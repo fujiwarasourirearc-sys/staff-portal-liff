@@ -7,7 +7,7 @@
 (function () {
   'use strict';
   var C = window.SP_CONFIG || {};
-  var PAGES = { events: '催事情報', recruit: '募集シフト', notices: 'お知らせ' };
+  var PAGES = { events: '催事情報', recruit: 'お仕事を探す', notices: 'お知らせ' };
   var WD = ['日', '月', '火', '水', '木', '金', '土'];
   var RETRY_KEY = 'sp_relogin', FRESH_MS = 58000;   // 元データの読み取りから（60秒−通信の余裕2秒）
   var CATS = [
@@ -16,7 +16,7 @@
     { k: 'support', name: '催事スタッフ常設応援募集', desc: '催事スタッフも応募できる常設店舗の応援募集です。', f: function (it) { return it.support; } }
   ];
   var S = { idToken: '', nid: '', me: null, page: 'events', area: '', areaName: '', month: '', want: '', cache: {}, pending: {},
-    evTab: 'events', f: {}, fOpen: false, rcView: 'store', rcCat: 'saiji', rcLimit: 20, openN: {}, openD: {} };
+    evTab: 'events', f: {}, fOpen: false, rcView: 'store', rcCat: 'saiji', rcLimit: 20, openN: {}, openD: {}, openJ: {}, jf: {}, jMode: 'store' };
 
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -112,15 +112,16 @@
   }
 
   /** 催事情報の後追い（募集状況・シフト区分・注意事項）。一覧の表示は待たせない。 */
-  function loadExtra(force) {
+  function loadExtra(force, then) {   // then: 取得後に呼ぶ（2026-12-11 募集カードの催事詳細が使う）
     var k = keyOf('evextra', 'events', S.area, '');
     if (force) delete S.cache[k];
-    if (fresh(k)) return;
+    if (fresh(k)) { if (then) then(); return; }
     S.extraErr = false;
     post('evextra', 'events', k, function (d, ng) {
       if (ng || !d || (d.data && d.data.error)) { if (d && d.data) delete S.cache[k]; S.extraErr = true; }
       else if (d.area && S.cache[k]) S.cache[keyOf('evextra', 'events', d.area.id, '')] = S.cache[k];   // エリア未確定で要求したときも、そのエリアのキーで使う
       if (S.page === 'events' && S.cur && S.cur.page === 'events' && S.area === (d && d.area ? d.area.id : S.area)) render();
+      if (then) then();
     });
   }
 
@@ -130,7 +131,7 @@
     if (S.me.role === 'hq' && S.me.areas.length > 1) {   // 本部だけ（許可エリアの中から。最終判定はサーバー）
       var sel = el('select');
       S.me.areas.forEach(function (x) { var o = el('option', '', x.name); o.value = x.id; if (x.id === S.area) o.selected = true; sel.appendChild(o); });
-      sel.onchange = function () { S.area = sel.value; S.month = ''; S.f = {}; load(S.page); };   // エリアを変えたら検索条件も消す（他エリアの候補を残さない）
+      sel.onchange = function () { S.area = sel.value; S.month = ''; S.f = {}; S.jf = {}; load(S.page); };   // エリアを変えたら検索条件も消す（他エリアの候補を残さない）
       add(a, el('span', '', '表示エリア '), sel);
     } else {
       a.textContent = '所属エリア：' + S.areaName;
@@ -300,7 +301,7 @@
   }
   /** 募集シフトへ移動（対象月・区分・店舗を選んだ状態。データは取得済みなら再利用）。 */
   function goRecruit(a) {
-    S.month = a.m; S.rcCat = a.j ? 'jousetsu' : 'saiji'; S.rcView = 'store'; S.rcLimit = STEP; S.rcFocus = a.e;
+    S.month = a.m; S.rcCat = a.j ? 'jousetsu' : 'saiji'; S.jMode = 'store'; S.jf = {}; S.rcLimit = STEP; S.rcFocus = a.e;
     try { history.replaceState(null, '', location.pathname + '?p=recruit'); } catch (e) { /* 表示には影響しない */ }
     load('recruit');
     drawNav();
@@ -334,7 +335,6 @@
     add(w, el('div', '', text), sub ? el('div', 'muted', sub) : null);
     return add(r, w, applyBtn(d, cat, it, s));
   }
-  function slots(items) { return items.reduce(function (s, it) { return s + it.reds.length; }, 0); }
   var STEP = 20;   // 一度に描くカード数（「さらに表示」で増やす）
   function more(v, rest) {
     if (rest <= 0) return;
@@ -342,83 +342,200 @@
     b.onclick = function () { S.rcLimit += STEP; render(); };
     add(v, b);
   }
-  /** 日程未確定（店舗シフト未公開・赤セルなし）の募集概要。架空の日程は作らない。 */
-  function hopeCard(it, d, cat) {
-    var c = el('div', 'card');
-    var f = !!it.filled;   // D「シフト充足」（その月の一覧）を最優先
-    add(c, el('div', 't', it.brand), el('div', 's', it.store), add(el('div', 'badges'), el('span', 'b', it.jous ? '常設' : (it.kind || '催事')),
-      f ? el('span', 'b fill', FILLED_HEAD) : el('span', 'b hope', stateText(false, true, it.shiftOpen))));
-    if (f) add(c, el('div', 'fh', FILLED_HEAD), el('p', 'muted', FILLED_MSG));
-    else add(c, el('p', 'muted', it.shiftOpen ? '現在、追加募集の空き枠はありません。希望シフトはシフナビで受け付けています。' : '店舗シフト作成中のため、具体的な空き枠はまだ公開されていません。'));
-    var r = el('div', 'slot'); add(r, el('div', 'w'), hopeBtn(d, cat, it, f)); add(c, r);
-    return c;
+  /* ---------- お仕事を探す（2026-12-04・シフナビの「お仕事を探す」と同じ表示条件・同じ分類） ----------
+   * サーバーが返すのは 公開(B)・シフト空き募集(C) ON・充足(D) OFF・中止でない店舗だけ（E「店舗シフト公開可否」は問わない＝公開前／公開済みの分類にだけ使う）。
+   * 赤セルが無くても月間希望受付中なら「勤務希望受付中」として残す。絞り込み・開閉はすべて画面の中だけ（通信しない）。 */
+  var BANDS = ['早番', '中番', '遅番', '時短', 'その他'];
+  /** 正式な勤務区分名 → 勤務時間帯（複数可・名前は変えない）。早/中/遅/時短を含まない区分（通し・撤収・事務・時刻だけ等）は「その他」（欠落させない）。 */
+  function jobBands(label) {
+    var l = String(label || ''), o = [];
+    if (/早/.test(l)) o.push('早番');
+    if (/中番|中フォロー|中時短|^中$/.test(l)) o.push('中番');
+    if (/遅/.test(l)) o.push('遅番');
+    if (/時短/.test(l)) o.push('時短');
+    return o.length ? o : ['その他'];
   }
+  function bandOk(label, band) { return !band || jobBands(label).indexOf(band) >= 0; }
+  function ymdOf(month, d) { return month + '-' + ('0' + d).slice(-2); }
+  function lastDay(month) { var p = month.split('-').map(Number); return new Date(Date.UTC(p[0], p[1], 0)).getUTCDate(); }
+  /** 絞り込み後のカード（reds＝この条件で表示する募集日程）。null＝表示しない。 */
+  function jobView(it, F, mode, month) {
+    var reds = it.reds.filter(function (s) { return (mode !== 'date' || s.d === F.day) && bandOk(s.label, F.band); });
+    var hope = !!it.hope && (!F.band || (it.shiftTimes || []).some(function (x) { return bandOk(x.base, F.band); }))
+      && (mode !== 'date' || !it.reds.length && (!it.start || it.start <= ymdOf(month, F.day)) && (!it.end || ymdOf(month, F.day) <= it.end));   // 勤務日: 赤セルのある店舗はその日の募集だけ
+    if (!reds.length && !hope) return null;
+    return { it: it, reds: reds, hope: hope };
+  }
+  function uniqOf(list, k) { var o = {}; list.forEach(function (x) { if (x[k]) o[x[k]] = true; }); return Object.keys(o).sort(); }
   function renderRecruit(d) {
-    var v = view(), items = d.items || [];
-    if (d.months && d.months.length > 1) {
-      var ch = el('div', 'chips');
-      d.months.forEach(function (m) { var b = el('button', m === d.month ? 'on' : '', monthText(m)); b.onclick = function () { if (m === S.month) return; S.month = m; S.rcLimit = STEP; S.rcFocus = ''; load('recruit'); }; ch.appendChild(b); });
-      add(v, ch);
-    }
-    // 募集区分（応援募集は0件なら区分ごと出さない。取得済みのデータで判定＝取得中・失敗は0件扱いしない）
-    var cats = CATS.filter(function (c) { return c.k !== 'support' || items.some(c.f); });
+    var v = view(), all = d.items || [], F = S.jf = S.jf || {}, mode = S.jMode = S.jMode || 'store';
+    add(v, el('h2', 'ptitle', 'お仕事を探す'));
+    // 募集区分（応援募集は0件なら出さない）
+    var cats = CATS.filter(function (c) { return c.k !== 'support' || all.some(c.f); });
     if (!cats.some(function (c) { return c.k === S.rcCat; })) S.rcCat = 'saiji';
     var cat = cats.filter(function (c) { return c.k === S.rcCat; })[0];
     var cb = el('div', 'cats');
     cats.forEach(function (c) {
-      var mine = items.filter(c.f), hopeN = mine.filter(function (it) { return !it.reds.length; }).length, b = el('button', c.k === S.rcCat ? 'on' : '');
-      add(b, el('span', 'cn', c.name), el('span', 'cc', slots(mine) + '枠' + (hopeN ? '・受付中' + hopeN + '店舗' : '')));
+      var b = el('button', c.k === S.rcCat ? 'on' : '');
+      add(b, el('span', 'cn', c.name), el('span', 'cc', all.filter(c.f).length + '店舗'));
       b.onclick = function () { S.rcCat = c.k; S.rcLimit = STEP; S.rcFocus = ''; render(); };
       cb.appendChild(b);
     });
-    add(v, cb);
-    add(v, el('div', 'note', cat.desc));
+    add(v, cb, el('div', 'note', cat.desc));
+    // 検索方法
     var tabs = el('div', 'tabs');
-    [['store', '店舗別'], ['date', '日付別']].forEach(function (t) {
-      var b = el('button', S.rcView === t[0] ? 'on' : '', t[1]); b.onclick = function () { S.rcView = t[0]; S.rcLimit = STEP; render(); }; tabs.appendChild(b);
+    [['store', '店舗から探す'], ['date', '勤務日から探す']].forEach(function (t) {
+      var b = el('button', mode === t[0] ? 'on' : '', t[1]); b.onclick = function () { S.jMode = t[0]; S.rcLimit = STEP; render(); }; tabs.appendChild(b);
     });
     add(v, tabs);
+    // 連動する候補（対象月 → エリア → ブランド → 勤務地）。条件の変更で無くなった選択は解除する
+    var base = all.filter(cat.f);
+    var areas = uniqOf(base, 'area'); if (F.area && areas.indexOf(F.area) < 0) F.area = '';
+    var l1 = base.filter(function (it) { return !F.area || it.area === F.area; });
+    var brands = uniqOf(l1, 'brand'); if (F.brand && brands.indexOf(F.brand) < 0) F.brand = '';
+    var l2 = l1.filter(function (it) { return !F.brand || it.brand === F.brand; });
+    var stores = uniqOf(l2, 'store'); if (F.store && stores.indexOf(F.store) < 0) F.store = '';
+    var l3 = l2.filter(function (it) { return (!F.store || it.store === F.store) && (!F.st || (F.st === 'pub') === !!it.shiftOpen); });
+    // 勤務日（今月は今日以降）。既定＝条件に合う募集がある最初の日
+    var cur = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10), first = d.month === cur.slice(0, 7) ? Number(cur.slice(8, 10)) : 1, days = [];
+    for (var dd = first; dd <= lastDay(d.month); dd++) days.push(dd);
+    var cnt = function (day) { return l3.filter(function (it) { return jobView(it, { day: day, band: F.band }, 'date', d.month); }).length; };
+    if (mode === 'date' && days.indexOf(F.day) < 0) F.day = days.filter(function (x) { return cnt(x) > 0; })[0] || days[0];
+    var p = el('div', 'card search jf');
+    var sel = function (label, key, opts, onch) {
+      var w = el('label', 'fld'), s2 = el('select');
+      add(w, el('span', '', label));
+      opts.forEach(function (x) { var o = el('option', '', x[1]); o.value = x[0]; if (String(x[0]) === String(key ? (F[key] || '') : d.month)) o.selected = true; s2.appendChild(o); });
+      s2.onchange = function () { onch ? onch(s2.value) : (F[key] = key === 'day' ? Number(s2.value) : s2.value); if (!onch) { S.rcLimit = STEP; render(); } };
+      return add(w, s2);
+    };
+    if (mode === 'date') add(p, sel('勤務日', 'day', days.map(function (x) { var n = cnt(x); return [x, dayText(d.month, x) + (n ? '　' + n + '店舗' : '　募集なし')]; })));
+    if (d.months && d.months.length) add(p, sel('対象月', '', d.months.map(function (m) { return [m, monthText(m)]; }), function (m) { if (m === S.month) return; S.month = m; S.rcLimit = STEP; S.rcFocus = ''; F.day = 0; load('recruit'); }));
+    add(p, sel('エリア', 'area', [['', 'すべて']].concat(areas.map(function (x) { return [x, x]; }))));
+    add(p, sel('ブランド', 'brand', [['', 'すべて']].concat(brands.map(function (x) { return [x, x]; }))));
+    add(p, sel('勤務地（館）', 'store', [['', 'すべて']].concat(stores.map(function (x) { return [x, x]; }))));
+    add(p, sel('募集状況', 'st', [['', 'すべての募集'], ['pre', 'シフト公開前店舗'], ['pub', 'シフト公開済み店舗']]));
+    add(p, sel('勤務時間帯', 'band', [['', 'すべて']].concat(BANDS.map(function (x) { return [x, x]; }))));
+    var cl = el('button', 'sub', '条件をクリア'); cl.onclick = function () { S.jf = { day: F.day }; S.rcLimit = STEP; render(); };
+    add(p, cl);
+    add(v, p);
     if (d.partial) add(v, el('p', 'muted', '一部の店舗の情報を読み込めませんでした。'));
-    var list = items.filter(cat.f), focus = S.rcFocus;
-    if (focus) {   // 催事情報から移動: 選んだ店舗を先頭に（判定は募集シフトの結果のまま）
-      var fi = list.filter(function (it) { return it.eventId === focus && it.reds.length; });
-      if (fi.length) list = fi.concat(list.filter(function (it) { return fi.indexOf(it) < 0; }));
-      add(v, el('p', 'muted focusnote', fi.length ? '催事情報から選んだ店舗を先頭に表示しています。日付・シフト区分を選んで「応募する」から進んでください。'
-        : '選んだ店舗の追加募集は、現在ありません（募集が終了した可能性があります）。'));
+    var list = l3.map(function (it) { return jobView(it, F, mode, d.month); }).filter(Boolean), focus = S.rcFocus;
+    if (focus) {   // 催事情報から移動: 選んだ店舗を先頭に
+      var fi = list.filter(function (x) { return x.it.eventId === focus; });
+      list = fi.concat(list.filter(function (x) { return fi.indexOf(x) < 0; }));
+      add(v, el('p', 'muted focusnote', fi.length ? '催事情報から選んだ店舗を先頭に表示しています。' : '選んだ店舗の募集は、現在この条件では表示されません（募集が終了した可能性があります）。'));
     }
-    if (!list.length) return add(v, add(el('div', 'card'), el('p', 'muted', monthText(d.month) + 'の' + cat.name + 'はありません。')));
-    add(v, el('p', 'muted guide', d.handoff
-      ? '【追加募集あり】公開済み店舗シフトの空き枠です。\n【希望シフト受付中】シフト確定前の希望受付です。\n応募はシフナビから行えます。'
-      : '【追加募集あり】は公開済みの店舗シフトの空き枠、【希望シフト受付中】は日程未確定の希望受付です。店舗・日付・区分の自動選択は準備中のため、シフナビで選んでください。'));
-    var lim = S.rcLimit || STEP, tm = function (s) { return [s.label, s.time].filter(Boolean).join('　'); };
-    if (S.rcView === 'store') {
-      list.slice(0, lim).forEach(function (it) {
-        if (!it.reds.length) return add(v, hopeCard(it, d, cat));
-        var c = el('div', 'card' + (focus && it.eventId === focus ? ' focus' : ''));
-        add(c, el('div', 't', it.brand), el('div', 's', it.store), add(el('div', 'badges'), el('span', 'b', it.jous ? '常設' : (it.kind || '催事')), el('span', 'b rec', '追加募集あり'), el('span', 'b', it.reds.length + '枠'),
-          it.hope ? el('span', 'b hope', '希望シフト受付中') : null));
-        it.reds.forEach(function (s) { add(c, slotRow(dayText(d.month, s.d) + '　' + s.label, s.time, d, cat, it, s)); });
-        add(v, c);
-      });
-      return more(v, list.length - lim);
-    }
-    var byDay = {};
-    list.forEach(function (it) { it.reds.forEach(function (s) { (byDay[s.d] = byDay[s.d] || []).push({ it: it, s: s }); }); });
-    var days = Object.keys(byDay).map(Number).sort(function (a, b) { return a - b; });
-    if (days.length) add(v, el('div', 'day', '追加募集（日付別）'));
-    days.slice(0, lim).forEach(function (day) {
-      add(v, el('div', 'day', dayText(d.month, day) + '（' + byDay[day].length + '枠）'));
-      var c = el('div', 'card');
-      byDay[day].forEach(function (x) { add(c, slotRow(x.it.brand + '　' + x.it.store, tm(x.s), d, cat, x.it, x.s)); });
-      add(v, c);
-    });
-    more(v, days.length - lim);
-    var hopes = list.filter(function (it) { return !it.reds.length; });
-    if (hopes.length) {   // 日程未確定の募集は別枠（見落とさないように）
-      add(v, el('div', 'day', '日程未確定の募集（希望シフト受付中・' + hopes.length + '店舗）'));
-      hopes.forEach(function (it) { add(v, hopeCard(it, d, cat)); });
-    }
+    add(v, el('p', 'muted count', (mode === 'date' ? dayText(d.month, F.day) + '　' : monthText(d.month) + '　') + list.length + '店舗'));
+    if (!list.length) return add(v, add(el('div', 'card'), el('p', 'muted', '条件に該当する募集はありません。')));
+    var lim = S.rcLimit || STEP;
+    list.slice(0, lim).forEach(function (x) { add(v, jobCard(x, d, cat, mode)); });
+    more(v, list.length - lim);
   }
+  /** 募集カード（主な項目は常時表示・募集日程の詳細だけ Event ID ごとに開閉）。 */
+  function jobCard(x, d, cat, mode) {
+    var it = x.it, c = el('div', 'card job' + (S.rcFocus && it.eventId === S.rcFocus ? ' focus' : ''));
+    add(c, el('div', 't', it.brand));
+    var b = el('div', 'badges');
+    add(b, el('span', 'b', it.jous ? '常設' : (it.kind || '催事')), el('span', 'b ' + (it.shiftOpen ? 'pub' : 'pre'), it.shiftOpen ? 'シフト公開済み' : 'シフト公開前'),
+      x.reds.length ? el('span', 'b rec', '追加募集あり') : null, x.hope ? el('span', 'b hope', '勤務希望受付中') : null);
+    add(c, b);
+    var dl = el('dl', 'jd'), row = function (k, val) { add(dl, el('dt', '', k)); var dd = el('dd'); dd.textContent = val; add(dl, dd); };
+    var dt = it.d || {};
+    row('勤務地（館）', it.store);
+    row('エリア', it.area || '未設定');
+    row('開催期間', it.start || it.end ? (it.start ? ymdText(it.start) : '-') + ' 〜 ' + (it.end ? ymdText(it.end) : '-') : '未設定');
+    row('営業時間', dt.open || dt.close ? (dt.open || '-') + ' 〜 ' + (dt.close || '-') + (dt.hours ? '（' + dt.hours + '）' : '') : '未設定');
+    if (x.reds.length) {
+      var seen = {}, kinds = [];   // 同じ区分・同じ時間は1つに（日によって時間が違えば別に出す）
+      x.reds.forEach(function (s) { var k = s.label + '|' + (s.time || ''); if (!seen[k]) { seen[k] = 1; kinds.push(s.label + (s.time ? '　' + s.time : '　（時間未設定）')); } });
+      var dayN = {}; x.reds.forEach(function (s) { dayN[s.d] = 1; });
+      row('募集シフト区分・勤務時間', kinds.join('\n'));
+      row('募集日数', Object.keys(dayN).length + '日');
+    } else {
+      row('募集', '勤務希望受付中（具体的な募集日程はまだありません）');
+      var st = (it.shiftTimes || []).map(function (s) { return s.base + (s.time ? '　' + s.time : ''); });
+      if (st.length) row('シフト区分・勤務時間', st.join('\n'));
+    }
+    add(c, dl);
+    if (!it.shiftOpen) add(c, el('p', 'jnote', 'シフト公開前の募集は「勤務希望の受付」です。応募しても勤務が確定するものではありません。'));
+    var btns = el('div', 'jbtns');
+    if (x.hope) add(btns, hopeBtn(d, { k: it.jous ? 'jousetsu' : 'saiji' }, it, false));
+    if (x.reds.length) {
+      var ob = el('button', 'apply', S.openJ[it.eventId] ? '募集日程を閉じる ▲' : '日程を選んで応募する ▼');
+      ob.onclick = function () { S.openJ[it.eventId] = !S.openJ[it.eventId]; render(); };
+      add(btns, ob);
+    }
+    var db = el('button', 'sub dtl', '催事詳細を見る');
+    db.onclick = function () { openDetail(it, d.month); };
+    add(btns, db);
+    add(c, btns);
+    if (x.reds.length && S.openJ[it.eventId]) {   // 開閉は Event ID ごと（同じブランドの別店舗に影響しない）
+      var box = el('div', 'jdays');
+      x.reds.slice().sort(function (a, b2) { return a.d - b2.d || (a.label < b2.label ? -1 : 1); }).forEach(function (s) { add(box, slotRow(dayText(d.month, s.d) + '　' + s.label, s.time, d, cat, it, s)); });
+      add(c, box);
+    }
+    return c;
+  }
+
+  /* ---------- 募集カード → 催事詳細（2026-12-11） ----------
+   * 催事情報タブと同じ詳細（detailBox＝シフナビ evDetail と同じ項目・順）を、同じデータ（evextra・同じキャッシュ）で重ねて表示する。
+   * 新しい通信・新しいサーバー処理はない。照合は「対象月＋月別 Event ID」の完全一致だけ（ブランド・店舗名では照合しない）。
+   * 閉じる: ✕ ／「募集一覧に戻る」／外側タップ／端末の戻る（履歴を1つ積む）。一覧は描き直さない（位置・開閉はそのまま）。 */
+  /** 純関数: 募集（対象月・月別 Event ID）に対応する催事情報の項目（evextra の map 値）。無ければ null（掲載前・掲載終了・中止・他エリア）。 */
+  function evFind(map, month, eventId) {
+    if (!map || !month || !eventId) return null;
+    var ids = Object.keys(map);
+    for (var i = 0; i < ids.length; i++) if ((map[ids[i]].apply || []).some(function (a) { return a.m === month && a.e === eventId; })) return map[ids[i]];
+    return null;
+  }
+  var DT = null;   // 開いている催事詳細 {it:募集の項目, month, k:evextra のキー, pushed}
+  function openDetail(it, month) {
+    var k = keyOf('evextra', 'events', S.area, '');
+    if (DT) { DT.it = it; DT.month = month; DT.k = k; }
+    else {
+      DT = { it: it, month: month, k: k, pushed: false };
+      try { history.pushState({ spd: 1 }, '', location.href); DT.pushed = true; } catch (e) { /* 戻るボタンで閉じられないだけ */ }
+    }
+    drawDetail();
+    loadExtra(false, function () { if (DT && DT.k === k) drawDetail(); });
+  }
+  function drawDetail() {
+    if (!DT) return;
+    var o = $('evdlg');
+    if (!o) { o = el('div', 'dlg'); o.id = 'evdlg'; o.onclick = function (e) { if (e.target === o) closeDetail(); }; document.body.appendChild(o); }
+    o.textContent = '';
+    var it = DT.it, X = fresh(DT.k), map = X && X.data && X.data.map, box = el('div', 'dlgbox');
+    var head = el('div', 'dlghead'), cb = el('button', 'dlgclose', '✕ 閉じる');
+    cb.onclick = function () { closeDetail(); };
+    add(box, add(head, el('div', 'dlgttl', '催事詳細'), cb));
+    add(box, el('div', 't', it.brand), el('div', 's', it.store),
+      it.start || it.end ? el('div', 's muted', (it.start ? ymdText(it.start) : '-') + ' 〜 ' + (it.end ? ymdText(it.end) : '-')) : null);
+    if (!map) {
+      if (S.extraErr) {
+        var rb = el('button', 'sub', '再取得');
+        rb.onclick = function () { var k = DT.k; S.extraErr = false; drawDetail(); loadExtra(true, function () { if (DT && DT.k === k) drawDetail(); }); };
+        add(box, add(el('p', 'ng', '催事詳細を取得できませんでした。'), rb));
+      } else add(box, add(el('p', 'muted loading'), el('span', 'spin'), el('span', '', '催事詳細を読み込み中…')));
+    } else {
+      var ex = evFind(map, DT.month, it.eventId);
+      if (ex) add(box, detailBox({ d: {} }, ex));
+      else add(box, el('p', 'muted', 'この催事の詳細は現在公開されていません（催事情報への掲載前、または掲載が終了した可能性があります）。'));
+    }
+    var bk = el('button', 'apply sub dlgback', '募集一覧に戻る');
+    bk.onclick = function () { closeDetail(); };
+    add(o, add(box, bk));
+    document.body.classList.add('dlgopen');
+  }
+  function closeDetail(fromPop) {
+    if (!DT) return;
+    var pushed = DT.pushed, o = $('evdlg');
+    DT = null;
+    if (o) o.parentNode.removeChild(o);
+    document.body.classList.remove('dlgopen');
+    if (pushed && !fromPop) { try { history.back(); } catch (e) { /* 表示には影響しない */ } }   // 積んだ履歴を戻す（popstate では DT が無いので何もしない）
+  }
+  if (window.addEventListener) window.addEventListener('popstate', function () { if (DT) closeDetail(true); });   // 端末・LINEの戻る
 
   /* ---------- お知らせ ---------- */
   function renderNotices(d) {
@@ -442,6 +559,10 @@
   /* ---------- 起動 ---------- */
   function start() {
     if (!C.LIFF_ID || !C.API_URL) { msg('設定が完了していません（LIFF ID・API URL）。', true); return; }
+    if (C.ENV_LABEL) {   // テスト環境（/test/ の config.js だけに ENV_LABEL がある）: 本番と見分ける帯。本番の config.js には無いので表示しない
+      var bar = el('div', 'envbar', C.ENV_LABEL); document.body.insertBefore(bar, document.body.firstChild);
+      try { document.title = '【テスト】' + document.title; } catch (e) { /* 表示には影響しない */ }
+    }
     loading('LINEで確認中…');
     liff.init({ liffId: C.LIFF_ID }).then(function () {
       if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }   // 外部ブラウザで開いた場合
