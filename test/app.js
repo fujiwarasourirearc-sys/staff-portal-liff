@@ -112,15 +112,16 @@
   }
 
   /** 催事情報の後追い（募集状況・シフト区分・注意事項）。一覧の表示は待たせない。 */
-  function loadExtra(force) {
+  function loadExtra(force, then) {   // then: 取得後に呼ぶ（2026-12-11 募集カードの催事詳細が使う）
     var k = keyOf('evextra', 'events', S.area, '');
     if (force) delete S.cache[k];
-    if (fresh(k)) return;
+    if (fresh(k)) { if (then) then(); return; }
     S.extraErr = false;
     post('evextra', 'events', k, function (d, ng) {
       if (ng || !d || (d.data && d.data.error)) { if (d && d.data) delete S.cache[k]; S.extraErr = true; }
       else if (d.area && S.cache[k]) S.cache[keyOf('evextra', 'events', d.area.id, '')] = S.cache[k];   // エリア未確定で要求したときも、そのエリアのキーで使う
       if (S.page === 'events' && S.cur && S.cur.page === 'events' && S.area === (d && d.area ? d.area.id : S.area)) render();
+      if (then) then();
     });
   }
 
@@ -465,6 +466,9 @@
       ob.onclick = function () { S.openJ[it.eventId] = !S.openJ[it.eventId]; render(); };
       add(btns, ob);
     }
+    var db = el('button', 'sub dtl', '催事詳細を見る');
+    db.onclick = function () { openDetail(it, d.month); };
+    add(btns, db);
     add(c, btns);
     if (x.reds.length && S.openJ[it.eventId]) {   // 開閉は Event ID ごと（同じブランドの別店舗に影響しない）
       var box = el('div', 'jdays');
@@ -473,6 +477,65 @@
     }
     return c;
   }
+
+  /* ---------- 募集カード → 催事詳細（2026-12-11） ----------
+   * 催事情報タブと同じ詳細（detailBox＝シフナビ evDetail と同じ項目・順）を、同じデータ（evextra・同じキャッシュ）で重ねて表示する。
+   * 新しい通信・新しいサーバー処理はない。照合は「対象月＋月別 Event ID」の完全一致だけ（ブランド・店舗名では照合しない）。
+   * 閉じる: ✕ ／「募集一覧に戻る」／外側タップ／端末の戻る（履歴を1つ積む）。一覧は描き直さない（位置・開閉はそのまま）。 */
+  /** 純関数: 募集（対象月・月別 Event ID）に対応する催事情報の項目（evextra の map 値）。無ければ null（掲載前・掲載終了・中止・他エリア）。 */
+  function evFind(map, month, eventId) {
+    if (!map || !month || !eventId) return null;
+    var ids = Object.keys(map);
+    for (var i = 0; i < ids.length; i++) if ((map[ids[i]].apply || []).some(function (a) { return a.m === month && a.e === eventId; })) return map[ids[i]];
+    return null;
+  }
+  var DT = null;   // 開いている催事詳細 {it:募集の項目, month, k:evextra のキー, pushed}
+  function openDetail(it, month) {
+    var k = keyOf('evextra', 'events', S.area, '');
+    if (DT) { DT.it = it; DT.month = month; DT.k = k; }
+    else {
+      DT = { it: it, month: month, k: k, pushed: false };
+      try { history.pushState({ spd: 1 }, '', location.href); DT.pushed = true; } catch (e) { /* 戻るボタンで閉じられないだけ */ }
+    }
+    drawDetail();
+    loadExtra(false, function () { if (DT && DT.k === k) drawDetail(); });
+  }
+  function drawDetail() {
+    if (!DT) return;
+    var o = $('evdlg');
+    if (!o) { o = el('div', 'dlg'); o.id = 'evdlg'; o.onclick = function (e) { if (e.target === o) closeDetail(); }; document.body.appendChild(o); }
+    o.textContent = '';
+    var it = DT.it, X = fresh(DT.k), map = X && X.data && X.data.map, box = el('div', 'dlgbox');
+    var head = el('div', 'dlghead'), cb = el('button', 'dlgclose', '✕ 閉じる');
+    cb.onclick = function () { closeDetail(); };
+    add(box, add(head, el('div', 'dlgttl', '催事詳細'), cb));
+    add(box, el('div', 't', it.brand), el('div', 's', it.store),
+      it.start || it.end ? el('div', 's muted', (it.start ? ymdText(it.start) : '-') + ' 〜 ' + (it.end ? ymdText(it.end) : '-')) : null);
+    if (!map) {
+      if (S.extraErr) {
+        var rb = el('button', 'sub', '再取得');
+        rb.onclick = function () { var k = DT.k; S.extraErr = false; drawDetail(); loadExtra(true, function () { if (DT && DT.k === k) drawDetail(); }); };
+        add(box, add(el('p', 'ng', '催事詳細を取得できませんでした。'), rb));
+      } else add(box, add(el('p', 'muted loading'), el('span', 'spin'), el('span', '', '催事詳細を読み込み中…')));
+    } else {
+      var ex = evFind(map, DT.month, it.eventId);
+      if (ex) add(box, detailBox({ d: {} }, ex));
+      else add(box, el('p', 'muted', 'この催事の詳細は現在公開されていません（催事情報への掲載前、または掲載が終了した可能性があります）。'));
+    }
+    var bk = el('button', 'apply sub dlgback', '募集一覧に戻る');
+    bk.onclick = function () { closeDetail(); };
+    add(o, add(box, bk));
+    document.body.classList.add('dlgopen');
+  }
+  function closeDetail(fromPop) {
+    if (!DT) return;
+    var pushed = DT.pushed, o = $('evdlg');
+    DT = null;
+    if (o) o.parentNode.removeChild(o);
+    document.body.classList.remove('dlgopen');
+    if (pushed && !fromPop) { try { history.back(); } catch (e) { /* 表示には影響しない */ } }   // 積んだ履歴を戻す（popstate では DT が無いので何もしない）
+  }
+  if (window.addEventListener) window.addEventListener('popstate', function () { if (DT) closeDetail(true); });   // 端末・LINEの戻る
 
   /* ---------- お知らせ ---------- */
   function renderNotices(d) {
