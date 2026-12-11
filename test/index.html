@@ -93,6 +93,15 @@
   .jnote { margin: 8px 0 0; font-size: 12px; color: #5e35b1; background: #f6f2fc; border-radius: 6px; padding: 6px 8px; }
   .jbtns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .jbtns .apply { flex: 1; padding: 10px 12px; font-size: 14px; }
+  .jbtns .dtl { margin-left: 0; padding: 10px 12px; font-size: 14px; }
+  /* 2026-12-11 募集カードの催事詳細（重ねて表示・一覧はそのまま） */
+  body.dlgopen { overflow: hidden; }
+  .dlg { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.45); display: flex; align-items: flex-end; justify-content: center; }
+  .dlgbox { background: #fff; width: 100%; max-width: 640px; max-height: 88vh; overflow-y: auto; -webkit-overflow-scrolling: touch; border-radius: 12px 12px 0 0; padding: 0 14px calc(14px + env(safe-area-inset-bottom)); }
+  .dlghead { position: sticky; top: 0; background: #fff; display: flex; justify-content: space-between; align-items: center; padding: 12px 0 8px; border-bottom: 1px solid #eee; margin-bottom: 8px; }
+  .dlgttl { font-weight: bold; color: #C9650D; }
+  .dlgclose { border: 1px solid #ccc; background: #fff; border-radius: 16px; padding: 6px 12px; font-size: 14px; }
+  .dlgback { display: block; width: 100%; margin: 12px 0 0; padding: 10px; font-size: 14px; }
   .jdays { margin-top: 6px; border-top: 1px dashed #eee; }
 </style>
 </head>
@@ -112,6 +121,6 @@
 <main id="view"><div class="card">読み込み中…</div></main>
 <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script src="config.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2026-12-11a"></script>
 </body>
 </html>
