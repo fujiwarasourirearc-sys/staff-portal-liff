@@ -1,6 +1,8 @@
 // スタッフポータル LIFF ページ
-// - LIFF 初期化後に IDトークンを取得し、本文（POST）で GAS へ送る。URL にトークン・UID・エリアを載せない。
-// - 本人・表示エリア・表示してよいデータはサーバーが毎回決める。このページは受け取った結果を表示するだけ（文字は textContent で入れる）。
+// - 2026-12-18 一般公開: LINEログイン・LINE連携・スタッフIDは不要（本人の情報は送らない・受け取らない）。応募はシフナビで本人確認する。
+// - エリアは初回に選び、この端末（localStorage）に保存する。全員がいつでも切り替えられる（?area= でも指定可）。
+// - 取得: Supabase の公開用データ（sp_pub_read・選んだエリアの全タブ分を1回で）→ 無い・古い・失敗のときだけ GAS（op:'pub'）。
+//   公開停止（off）のときは GAS へも行かない。表示してよいデータはサーバー（GAS の公開用データの作成処理）が決める。文字は textContent で入れる。
 // - 取得済みデータは「元データの読み取りから60秒」以内だけ再利用（サーバーが返す age＝元データの古さを差し引く。エリア・ページ・月ごとに別）。
 // - 催事情報は一覧と募集状況を同時に要求し、最初のタブを描いた後に他のタブを先読みする（タブ切替で待たない）。
 // - 古い通信結果は捨てる（表示中のページ・エリア・月の要求と一致したものだけ描画）。
@@ -9,13 +11,14 @@
   var C = window.SP_CONFIG || {};
   var PAGES = { events: '催事情報', recruit: 'お仕事を探す', notices: 'お知らせ' };
   var WD = ['日', '月', '火', '水', '木', '金', '土'];
-  var RETRY_KEY = 'sp_relogin', FRESH_MS = 58000;   // 元データの読み取りから（60秒−通信の余裕2秒）
+  var FRESH_MS = 58000;   // 元データの読み取りから（60秒−通信の余裕2秒）
+  var AREA_KEY = 'sp_area', OFF_MSG = '現在、情報の公開を停止しています。';
   var CATS = [
     { k: 'saiji', name: '催事スタッフ募集', desc: '催事・長期催事の募集情報です。', f: function (it) { return !it.jous; } },
     { k: 'jousetsu', name: '常設スタッフ募集', desc: '常設スタッフ向けの募集情報です。催事専任スタッフは応募対象外です。', f: function (it) { return it.jous; } },
     { k: 'support', name: '催事スタッフ常設応援募集', desc: '催事スタッフも応募できる常設店舗の応援募集です。', f: function (it) { return it.support; } }
   ];
-  var S = { idToken: '', nid: '', me: null, page: 'events', area: '', areaName: '', month: '', want: '', cache: {}, pending: {},
+  var S = { nid: '', me: null, sbFly: {}, sbMemo: null, liffOk: false, page: 'events', area: '', areaName: '', month: '', want: '', cache: {}, pending: {},
     evTab: 'events', f: {}, fOpen: false, rcView: 'store', rcCat: 'saiji', rcLimit: 20, openN: {}, openD: {}, openJ: {}, jf: {}, jMode: 'store' };
 
   function $(id) { return document.getElementById(id); }
@@ -29,8 +32,22 @@
     add(v, c);
   }
   function loading(text) { var v = view(), c = el('div', 'card loading'); add(c, el('span', 'spin'), el('span', '', text || '読み込み中…')); add(v, c); }
-  function pageOf() { var p = new URLSearchParams(location.search).get('p'); return Object.prototype.hasOwnProperty.call(PAGES, p) ? p : 'events'; }
-  function nidOf() { var x = new URLSearchParams(location.search).get('id') || ''; return /^[A-Za-z0-9_\-]{1,60}$/.test(x) ? x : ''; }   // LINEの「詳細を見る」で開くお知らせID（判定はサーバー）
+  /** URL の値。LIFF の転送で ?liff.state=… に入っているときも読む（liff.init を待たずに表示を始める）。 */
+  function param(name) {
+    var q = new URLSearchParams(location.search), v = q.get(name), ls = q.get('liff.state');
+    if (v == null && ls) { var i = ls.indexOf('?'); if (i >= 0) v = new URLSearchParams(ls.slice(i)).get(name); }
+    return v || '';
+  }
+  function pageOf() { var p = param('p'); return Object.prototype.hasOwnProperty.call(PAGES, p) ? p : 'events'; }
+  function nidOf() { var x = param('id'); return /^[A-Za-z0-9_\-]{1,60}$/.test(x) ? x : ''; }   // LINEの「詳細を見る」で開くお知らせID
+  function areaOk(a) { return /^[A-Z0-9_]{1,20}$/.test(a || ''); }
+  function stored(k) { try { return (window.localStorage && localStorage.getItem(k)) || ''; } catch (e) { return ''; } }
+  function store(k, v) { try { if (!window.localStorage) return; if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) { /* 保存できない端末は毎回選ぶ */ } }
+  /** 外部ページを開く（LINE内は liff.openWindow・それ以外は新しいタブ）。 */
+  function openUrl(url, external) {
+    try { if (S.liffOk && liff.isInClient && liff.isInClient()) { liff.openWindow({ url: url, external: !!external }); return; } } catch (e) { /* 下で開く */ }
+    if (window.open) window.open(url, '_blank', 'noopener');
+  }
 
   function ymdText(s) {   // 'YYYY-MM-DD' → 'M/D(曜)'
     var p = String(s).split('-').map(Number);
@@ -45,21 +62,102 @@
   function keyOf(op, page, area, month) { return [op, page, area || '', page === 'recruit' ? (month || '') : '', page === 'notices' ? S.nid : ''].join('|'); }
   function fresh(k) { var x = S.cache[k]; return x && Date.now() < x.exp ? x.d : null; }
   function keep(k, d) { var age = Math.max(0, Number(d && d.age) || 0); S.cache[k] = { d: d, exp: Date.now() + FRESH_MS - age }; }
-  function post(op, page, k, done) {
+  /** GAS（Supabase に無い・古いときだけ）。本文は ページ・エリア・月だけ（本人の情報・トークンは送らない）。 */
+  function post(page, k, done) {
     if (S.pending[k]) { S.pending[k].push(done); return; }   // 同じ要求を重ねない
     S.pending[k] = [done];
     var fin = function (d, ng) { var cbs = S.pending[k] || []; delete S.pending[k]; cbs.forEach(function (f) { f(d, ng); }); };
     fetch(C.API_URL, {
       method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },   // 単純リクエスト（事前確認なし）
-      body: JSON.stringify({ op: op, idToken: S.idToken, page: page, area: S.area, month: page === 'recruit' ? S.month : '', nid: page === 'notices' ? S.nid : '' }),
+      body: JSON.stringify({ op: 'pub', page: page, area: S.area, month: page === 'recruit' ? S.month : '' }),
       credentials: 'omit', cache: 'no-store'
     }).then(function (r) { return r.json(); }).then(function (d) {
-      if (d && d.ok) { sessionStorage.removeItem(RETRY_KEY); keep(k, d); fin(d); return; }
-      if (d && d.code === 'token_expired' && !sessionStorage.getItem(RETRY_KEY)) {   // 1回だけ取り直す
-        sessionStorage.setItem(RETRY_KEY, '1'); liff.logout(); liff.login({ redirectUri: location.href }); return;
-      }
+      if (d && d.ok) { if (page === 'notices' && d.area) d.data = noticeView(d.data, d.area.id, S.nid); keep(k, d); fin(d); return; }
       fin(d, true);
     }).catch(function () { fin(null, true); });
+  }
+
+  /* ---------- Supabase（公開用データ） ---------- */
+  function sbOn() { return !!(C.SB_URL && C.SB_KEY); }
+  /** 選んだエリアの公開データ（全タブ分＋全エリア共通の meta・お知らせ）を1回で。同時の要求は1回にまとめ、5秒以内の結果は使い回す。 */
+  function sbBundle(area, done) {
+    var m = S.sbMemo;
+    if (m && m.area === area && Date.now() - m.at < 5000) { done(m.j); return; }
+    if (S.sbFly[area]) { S.sbFly[area].push(done); return; }
+    S.sbFly[area] = [done];
+    var fin = function (j) { var cbs = S.sbFly[area] || []; delete S.sbFly[area]; if (j && j.s === 'ok') S.sbMemo = { area: area, at: Date.now(), j: j }; cbs.forEach(function (f) { f(j); }); };
+    fetch(C.SB_URL + '/rest/v1/rpc/sp_pub_read', { method: 'POST', headers: { apikey: C.SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_area: area || '_' }), cache: 'no-store', credentials: 'omit'
+    }).then(function (r) { return r.ok ? r.json() : null; }).then(fin).catch(function () { fin(null); });
+  }
+  /** 純関数: 全エリア分の公開お知らせ → 1エリア分（items）＋LINEの「詳細を見る」で指定されたお知らせ（focus／focusMissing）。 */
+  function noticeView(all, area, nid) {
+    if (!all || all.closed || all.error || !all.items) return all || {};
+    var out = { items: all.items.filter(function (n) { return (n.areas || []).indexOf(area) >= 0; }) };
+    if (nid) { var f = all.items.filter(function (n) { return n.id === nid; })[0]; if (f) out.focus = f; else out.focusMissing = true; }
+    return out;
+  }
+  /** 純関数: sp_pub_read の行 → {meta, bad, map:{キャッシュキー: 応答}}（応答は GAS と同じ形・描画処理をそのまま使う）。 */
+  function rowsToResp(rows, area, nid) {
+    var by = {}, out = {};
+    (rows || []).forEach(function (r) { by[r.area + '|' + r.kind] = r; });
+    var mr = by['_|meta'];
+    if (!mr || !mr.body || !mr.body.areas) return { meta: null, map: out };
+    var a = mr.body.areas.filter(function (x) { return x.id === area; })[0];
+    if (!a) return { meta: mr.body, bad: true, map: out };
+    var me = { role: 'pub', areas: mr.body.areas.map(function (x) { return { id: x.id, name: x.name }; }) }, ar = { id: a.id, name: a.name };
+    var resp = function (page, data, age) { return { ok: true, me: me, area: ar, page: page, data: data, age: Number(age) || 0 }; };
+    var ev = by[area + '|events'], ex = by[area + '|evextra'], nt = by['_|notices'];
+    if (ev) out[keyOf('page', 'events', area, '')] = resp('events', ev.body, ev.age);
+    if (ex) out[keyOf('evextra', 'events', area, '')] = resp('events', ex.body, ex.age);
+    if (nt) out[keyOf('page', 'notices', area, '')] = resp('notices', a.notices ? noticeView(nt.body, area, nid) : { closed: true, message: a.closedMsg || 'このエリアの情報は準備中です。' }, nt.age);
+    Object.keys(by).forEach(function (k) {
+      var r = by[k];
+      if (r.area === area && r.kind.indexOf('recruit:') === 0) out[keyOf('page', 'recruit', area, r.kind.slice(8))] = resp('recruit', r.body, r.age);
+    });
+    return { meta: mr.body, map: out };
+  }
+  /** 1ページ分の取得: Supabase → 無い・古い・失敗なら GAS。公開停止（off）は GAS へも行かない。 */
+  function getPage(op, page, k, done) {
+    var gas = function () { post(op === 'evextra' ? 'evextra' : page, k, done); };
+    if (!sbOn() || !S.area) { gas(); return; }
+    sbBundle(S.area, function (j) {
+      if (j && j.s === 'off') { done({ ok: false, code: 'pub_off', message: OFF_MSG }, true); return; }
+      if (!j || j.s !== 'ok') { gas(); return; }
+      var R = rowsToResp(j.rows, S.area, S.nid);
+      if (R.bad) { done({ ok: false, code: 'bad_area', message: 'エリアを選び直してください。' }, true); return; }
+      Object.keys(R.map).forEach(function (x) { keep(x, R.map[x]); });
+      if (R.map[k]) done(R.map[k]); else gas();
+    });
+  }
+  /** エリア一覧（エリア選択用）。 */
+  function getMeta(done) {
+    var gas = function () {
+      fetch(C.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ op: 'pub', page: 'meta' }), credentials: 'omit', cache: 'no-store' })
+        .then(function (r) { return r.json(); }).then(function (d) { done(d && d.ok ? d.data : null, d); }).catch(function () { done(null, null); });
+    };
+    if (!sbOn()) { gas(); return; }
+    sbBundle('_', function (j) {
+      if (j && j.s === 'off') { done(null, { code: 'pub_off' }); return; }
+      var m = j && j.s === 'ok' ? (j.rows || []).filter(function (r) { return r.area === '_' && r.kind === 'meta'; })[0] : null;
+      if (m && m.body && m.body.areas) done(m.body); else gas();
+    });
+  }
+  function setArea(id) { S.area = id; S.month = ''; S.f = {}; S.jf = {}; S.rcFocus = ''; store(AREA_KEY, id); }   // 検索条件も消す（他エリアの候補を残さない）
+  /** エリア選択（初回・保存したエリアが無くなったとき）。 */
+  function pickArea() {
+    $('nav').hidden = true; $('area').textContent = '';
+    loading('エリアを確認中…');
+    getMeta(function (meta, d) {
+      if (!meta || !(meta.areas || []).length) {
+        if (d && d.code === 'pub_off') return msg(OFF_MSG);
+        return msg('表示できませんでした。', true, '時間をおいて再読み込みしてください。', function () { pickArea(); });
+      }
+      var v = view(), c = el('div', 'card'), box = el('div', 'chips');
+      add(c, el('p', 't', '表示するエリアを選んでください'), el('p', 'muted', '選んだエリアはこの端末に保存され、次回からそのエリアを表示します。画面上部でいつでも切り替えられます。'));
+      meta.areas.forEach(function (a) { var b = el('button', '', a.name); b.onclick = function () { setArea(a.id); load(S.page || pageOf()); }; box.appendChild(b); });
+      add(v, add(c, box));
+    });
   }
 
   function load(page, force) {
@@ -71,9 +169,11 @@
     if (c) { apply(c); return; }
     loading(page === 'recruit' ? '募集情報を読み込み中…' : '読み込み中…');
     if (page === 'events') loadExtra();   // 募集状況・シフト時間も同時に要求（一覧の表示は待たせない）
-    post('page', page, k, function (d, ng) {
+    getPage('page', page, k, function (d, ng) {
       if (S.want !== k) return;   // 別のページ・エリア・月へ移った後の応答は描画しない
       if (ng) {
+        if (d && d.code === 'bad_area') { store(AREA_KEY, ''); S.area = ''; return pickArea(); }   // 保存したエリアが公開対象から外れた
+        if (d && d.code === 'busy') return msg(d.message || '混み合っています。', true, '', function () { load(page, true); });
         if (d && d.code) { $('nav').hidden = true; $('area').textContent = ''; return msg(d.message || '表示できませんでした。', true, '（' + d.code + '）'); }
         return msg('通信できませんでした。', true, '電波の良い場所で再読み込みしてください。', function () { load(page, true); });
       }
@@ -93,7 +193,7 @@
         if (p === S.page) return;
         var k = keyOf('page', p, S.area, p === 'recruit' ? S.month : '');
         if (fresh(k)) return;
-        post('page', p, k, function (d, ng) {
+        getPage('page', p, k, function (d, ng) {
           if (ng || !d || !d.area) return;
           var k2 = keyOf('page', p, d.area.id, p === 'recruit' && d.data && d.data.month ? d.data.month : S.month);
           if (k2 !== k && S.cache[k]) S.cache[k2] = S.cache[k];
@@ -117,7 +217,7 @@
     if (force) delete S.cache[k];
     if (fresh(k)) { if (then) then(); return; }
     S.extraErr = false;
-    post('evextra', 'events', k, function (d, ng) {
+    getPage('evextra', 'events', k, function (d, ng) {
       if (ng || !d || (d.data && d.data.error)) { if (d && d.data) delete S.cache[k]; S.extraErr = true; }
       else if (d.area && S.cache[k]) S.cache[keyOf('evextra', 'events', d.area.id, '')] = S.cache[k];   // エリア未確定で要求したときも、そのエリアのキーで使う
       if (S.page === 'events' && S.cur && S.cur.page === 'events' && S.area === (d && d.area ? d.area.id : S.area)) render();
@@ -128,13 +228,13 @@
   /* ---------- ヘッダー・ページ切替 ---------- */
   function drawHeader() {
     var a = $('area'); a.textContent = '';
-    if (S.me.role === 'hq' && S.me.areas.length > 1) {   // 本部だけ（許可エリアの中から。最終判定はサーバー）
+    if (S.me.areas && S.me.areas.length > 1) {   // 2026-12-18 全員が切り替えられる（公開しているエリアの中から。最終判定はサーバー）
       var sel = el('select');
       S.me.areas.forEach(function (x) { var o = el('option', '', x.name); o.value = x.id; if (x.id === S.area) o.selected = true; sel.appendChild(o); });
-      sel.onchange = function () { S.area = sel.value; S.month = ''; S.f = {}; S.jf = {}; load(S.page); };   // エリアを変えたら検索条件も消す（他エリアの候補を残さない）
+      sel.onchange = function () { setArea(sel.value); load(S.page); };   // 選んだエリアは保存して次回も使う
       add(a, el('span', '', '表示エリア '), sel);
     } else {
-      a.textContent = '所属エリア：' + S.areaName;
+      a.textContent = '表示エリア：' + S.areaName;
     }
   }
   function drawNav() {
@@ -326,7 +426,7 @@
         go = url + (url.indexOf('?') >= 0 ? '&' : '?') + Object.keys(q).map(function (k) { return k + '=' + encodeURIComponent(q[k]); }).join('&');
         if (!window.confirm('シフナビを開きます。\nログイン後、' + (s ? '選んだ店舗・日程・シフト区分' : '選んだ店舗') + 'が選択された状態で表示されます。内容を確認して提出してください。\n応募できるかどうかはシフナビで確認されます。' + who)) return;
       } else if (!window.confirm('シフナビを開きます。\n店舗・日付・区分は自動では選択されません。シフナビでログイン後、「募集中のシフトに応募する」から選んでください。\n応募できるかどうかはシフナビで確認されます。' + who)) return;
-      liff.openWindow({ url: go, external: false });
+      openUrl(go, false);
     };
     return b;
   }
@@ -549,7 +649,7 @@
       add(c, el('div', 't', n.title), b);
       if (S.openN[n.id]) {
         add(c, el('div', 'body', n.body));
-        if (n.link) { var a = el('a', 'link', '添付リンクを開く'); a.href = '#'; a.onclick = function (e) { e.preventDefault(); liff.openWindow({ url: n.link, external: true }); }; add(c, a); }
+        if (n.link) { var a = el('a', 'link', '添付リンクを開く'); a.href = '#'; a.onclick = function (e) { e.preventDefault(); openUrl(n.link, true); }; add(c, a); }
       } else add(c, el('div', 'muted', '▼ タップして本文を表示'));
       c.onclick = function (e) { if (e.target.tagName === 'A') return; S.openN[n.id] = !S.openN[n.id]; render(); };
       add(v, c);
@@ -558,21 +658,21 @@
 
   /* ---------- 起動 ---------- */
   function start() {
-    if (!C.LIFF_ID || !C.API_URL) { msg('設定が完了していません（LIFF ID・API URL）。', true); return; }
+    if (!C.API_URL) { msg('設定が完了していません（API URL）。', true); return; }
     if (C.ENV_LABEL) {   // テスト環境（/test/ の config.js だけに ENV_LABEL がある）: 本番と見分ける帯。本番の config.js には無いので表示しない
       var bar = el('div', 'envbar', C.ENV_LABEL); document.body.insertBefore(bar, document.body.firstChild);
       try { document.title = '【テスト】' + document.title; } catch (e) { /* 表示には影響しない */ }
     }
-    loading('LINEで確認中…');
-    liff.init({ liffId: C.LIFF_ID }).then(function () {
-      if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }   // 外部ブラウザで開いた場合
-      S.idToken = liff.getIDToken();
-      S.nid = nidOf();
-      if (!S.idToken) { msg('LINEの認証情報を取得できませんでした。', true, 'LINEのメニューから開き直してください。'); return; }
-      load(pageOf());
-    }).catch(function (e) {
-      msg('表示できませんでした。LINEのメニューから開き直してください。', true, '（' + String(e && e.message || e).slice(0, 80) + '）');
-    });
+    // LIFF はシフナビ・リンクを LINE 内で開くためだけに使う（ログインしない・待たない。初期化できなくても閲覧できる）
+    try { if (C.LIFF_ID && window.liff) liff.init({ liffId: C.LIFF_ID }).then(function () { S.liffOk = true; }).catch(function () { S.liffOk = false; }); } catch (e) { S.liffOk = false; }
+    S.nid = nidOf();
+    S.page = pageOf();
+    var ua = param('area').toUpperCase();
+    if (areaOk(ua)) store(AREA_KEY, ua);   // URL で指定されたエリアも保存する
+    var sa = ua && areaOk(ua) ? ua : stored(AREA_KEY);
+    if (!areaOk(sa)) { pickArea(); return; }
+    S.area = sa;
+    load(S.page);
   }
   start();
 })();
