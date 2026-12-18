@@ -12,6 +12,8 @@
   var PAGES = { events: '催事情報', recruit: 'お仕事を探す', notices: 'お知らせ' };
   var WD = ['日', '月', '火', '水', '木', '金', '土'];
   var FRESH_MS = 58000;   // 元データの読み取りから（60秒−通信の余裕2秒）
+  // 2026-12-18 Supabase の公開データは、サーバーが鮮度の上限（sp_pub_read: 催事・催事詳細600秒／それ以外150秒）を超えたものを返さない。画面でもその上限まで使う（60秒で捨てて GAS へ行かない）
+  var SB_LIM_EV = 598000, SB_LIM = 148000;
   var AREA_KEY = 'sp_area', OFF_MSG = '現在、情報の公開を停止しています。';
   var CATS = [
     { k: 'saiji', name: '催事スタッフ募集', desc: '催事・長期催事の募集情報です。', f: function (it) { return !it.jous; } },
@@ -61,7 +63,7 @@
   /* ---------- 通信（キャッシュ・古い応答の破棄） ---------- */
   function keyOf(op, page, area, month) { return [op, page, area || '', page === 'recruit' ? (month || '') : '', page === 'notices' ? S.nid : ''].join('|'); }
   function fresh(k) { var x = S.cache[k]; return x && Date.now() < x.exp ? x.d : null; }
-  function keep(k, d) { var age = Math.max(0, Number(d && d.age) || 0); S.cache[k] = { d: d, exp: Date.now() + FRESH_MS - age }; }
+  function keep(k, d) { var age = Math.max(0, Number(d && d.age) || 0); S.cache[k] = { d: d, exp: Date.now() + (Number(d && d.lim) || FRESH_MS) - age }; }
   /** GAS（Supabase に無い・古いときだけ）。本文は ページ・エリア・月だけ（本人の情報・トークンは送らない）。 */
   function post(page, k, done) {
     if (S.pending[k]) { S.pending[k].push(done); return; }   // 同じ要求を重ねない
@@ -97,6 +99,22 @@
     if (nid) { var f = all.items.filter(function (n) { return n.id === nid; })[0]; if (f) out.focus = f; else out.focusMissing = true; }
     return out;
   }
+  /**
+   * 純関数: 催事の後追い（evextra・10分）に募集状況（evstat・2分）を重ねる。募集状況（extra・hope・apply）と応募先・引き継ぎ・欠け（partial）は evstat を正とし、
+   * 詳細（シフト時間・注意事項・d）は evextra のまま。evstat に無い項目は募集状況なし（apply 空）。どちらかが準備中・失敗ならそれをそのまま返す。
+   */
+  function withStat(ex, st) {
+    if (!ex || !st || ex.closed || ex.error || !ex.map) return ex;
+    if (st.closed || st.error || !st.map) return st;
+    var map = {};
+    Object.keys(ex.map).forEach(function (id) {
+      var a = ex.map[id] || {}, b = st.map[id] || { extra: false, hope: false, apply: [] }, o = {};
+      Object.keys(a).forEach(function (k) { o[k] = a[k]; });
+      o.extra = !!b.extra; o.hope = !!b.hope; o.apply = b.apply || [];
+      map[id] = o;
+    });
+    return { map: map, applyUrl: st.applyUrl, handoff: st.handoff, partial: !!st.partial, pm: st.pm };
+  }
   /** 純関数: sp_pub_read の行 → {meta, bad, map:{キャッシュキー: 応答}}（応答は GAS と同じ形・描画処理をそのまま使う）。 */
   function rowsToResp(rows, area, nid) {
     var by = {}, out = {};
@@ -106,10 +124,13 @@
     var a = mr.body.areas.filter(function (x) { return x.id === area; })[0];
     if (!a) return { meta: mr.body, bad: true, map: out };
     var me = { role: 'pub', areas: mr.body.areas.map(function (x) { return { id: x.id, name: x.name }; }) }, ar = { id: a.id, name: a.name };
-    var resp = function (page, data, age) { return { ok: true, me: me, area: ar, page: page, data: data, age: Number(age) || 0 }; };
+    var resp = function (page, data, age, lim) { return { ok: true, me: me, area: ar, page: page, data: data, age: Number(age) || 0, lim: lim || SB_LIM }; };
     var ev = by[area + '|events'], ex = by[area + '|evextra'], nt = by['_|notices'];
-    if (ev) out[keyOf('page', 'events', area, '')] = resp('events', ev.body, ev.age);
-    if (ex) out[keyOf('evextra', 'events', area, '')] = resp('events', ex.body, ex.age);
+    if (ev) out[keyOf('page', 'events', area, '')] = resp('events', ev.body, ev.age, SB_LIM_EV);
+    // 2026-12-18 催事情報の募集状況・応募導線は evstat（募集と同じ2分）で上書きする。evstat が無い・古い（返ってこない）ときは使わない（GAS から最新を取る）
+    var es = by[area + '|evstat'];
+    // 使える残り時間は 詳細（600秒−evextra の古さ）と 募集状況（150秒−evstat の古さ）の短い方（どちらの上限も超えない）
+    if (ex && es) out[keyOf('evextra', 'events', area, '')] = resp('events', withStat(ex.body, es.body), 0, Math.max(1, Math.min(SB_LIM_EV - (Number(ex.age) || 0), SB_LIM - (Number(es.age) || 0))));
     if (nt) out[keyOf('page', 'notices', area, '')] = resp('notices', a.notices ? noticeView(nt.body, area, nid) : { closed: true, message: a.closedMsg || 'このエリアの情報は準備中です。' }, nt.age);
     Object.keys(by).forEach(function (k) {
       var r = by[k];
@@ -349,7 +370,7 @@
         ex && (ex.apply ? ex.apply.some(function (a) { return a.h && !a.f; }) : ex.hope) ? el('span', 'b hope', '希望シフト受付中') : null,
         ex && (ex.apply || []).some(function (a) { return a.f; }) ? el('span', 'b fill', FILLED_HEAD) : null);   // 充足済みの月だけの希望受付は「受付中」バッジにしない
       add(c, b);
-      evApply(c, ex, X);
+      evApply(c, ex, X, x);
       var tg = el('button', 'more', S.openD[x.id] ? '詳細を閉じる ▲' : '詳細を見る ▼');
       tg.onclick = function () { S.openD[x.id] = !S.openD[x.id]; render(); };
       add(c, tg);
@@ -362,6 +383,17 @@
   var FILLED_HEAD = '✓ シフト充足済み';
   var FILLED_MSG = '現在、必要なスタッフ数を満たしているため、追加募集は行っておりません。今後、欠員が発生した際に追加募集を行う場合があります。';
   var NOT_OPEN = '現在募集しておりません';
+  var STAT_NG = '募集状況を確認できませんでした。時間をおいて開き直してください。';   // 2026-12-18 欠けているときは「募集していない」と言い切らない
+  /**
+   * 純関数: この催事の期間にかかる、募集状況を読めなかった月（pm）。pm が無い古い応答で partial だけのときは、確認できない月が分からないので '?'（全体を確認できない扱い）。
+   * 期間外の月が読めなかっただけなら []（その催事は「募集していない」と言ってよい）。
+   */
+  function ngMonths(dx, it) {
+    if (!dx || !dx.partial) return [];
+    if (!Array.isArray(dx.pm)) return ['?'];
+    var a = it && String(it.start || '').slice(0, 7), b = it && String(it.end || '').slice(0, 7);
+    return dx.pm.filter(function (m) { return !a || !b || (m >= a && m <= b); });
+  }
   function stateText(x, h, s) { return x && h ? '追加募集あり・希望シフト受付中' : x ? '追加募集あり' : h ? (s ? '希望シフト受付中' : 'シフト作成中・希望シフト受付中') : NOT_OPEN; }
   /** 希望提出ボタン（既存 applyBtn）。充足済みは控えめな枠線ボタン・「（充足済み）」。 */
   function hopeBtn(d, cat, it, filled) {
@@ -374,11 +406,11 @@
    * 催事情報の募集状況と応募導線。募集状況（evextra）の apply＝募集シフトと同じ判定結果（月・月別 Event ID・常設か・追加募集・希望受付・D充足・E公開）だけを使う。
    * 取得前・取得失敗は何も出さない。月ごとに判定・表示する（月をまたぐ催事で、ある月の充足を別の月に広げない。表示用の項目 id は使わない）。
    */
-  function evApply(c, ex, X) {
+  function evApply(c, ex, X, it) {
     var dx = X && X.data;
     if (!dx || !ex || !ex.apply) return;   // 判定結果が無い応答では何も言わない
-    var ap = ex.apply || [], box = el('div', 'evapply');
-    if (!ap.length) { add(box, el('div', 'st muted', NOT_OPEN)); return add(c, box); }
+    var ap = ex.apply || [], box = el('div', 'evapply'), ng = ngMonths(dx, it);
+    if (!ap.length) { add(box, el('div', 'st muted', ng.length ? STAT_NG : NOT_OPEN)); return add(c, box); }
     var ms = {}; ap.forEach(function (a) { ms[a.m] = true; });
     var multi = Object.keys(ms).length > 1, xMulti = Object.keys(ap.filter(function (a) { return a.x; }).reduce(function (o, a) { o[a.m] = 1; return o; }, {})).length > 1, hopeN = 0;
     ap.forEach(function (a) {
@@ -390,13 +422,18 @@
         if (!a.f && dx.handoff && multi) b.textContent += '（' + monthText(a.m) + '）';
         add(blk, b);
       }
-      if (a.x) {
+      if (a.x && dx.handoff && dx.applyUrl) {   // 2026-12-18 シフナビの追加募集（その月・その店舗）へ直接。日程・シフト区分はシフナビで選ぶ
+        var rb = applyBtn({ applyUrl: dx.applyUrl, handoff: dx.handoff, month: a.m }, { k: a.j ? 'jousetsu' : 'saiji' }, { eventId: a.e }, 'red');
+        if (xMulti) rb.textContent += '（' + monthText(a.m) + '）';
+        add(blk, rb);
+      } else if (a.x) {   // 引き継ぎOFF: 従来どおり募集シフトへ
         var xb = el('button', 'apply sub', '追加募集のシフトを確認する' + (xMulti ? '（' + monthText(a.m) + '）' : ''));
         xb.onclick = function () { goRecruit(a); };
         add(blk, xb);
       }
       add(box, blk);
     });
+    if (ng.length) add(box, el('p', 'muted', (ng[0] === '?' ? '一部の月' : ng.map(monthText).join('・')) + 'の募集状況を確認できませんでした。'));
     add(c, box);
   }
   /** 募集シフトへ移動（対象月・区分・店舗を選んだ状態。データは取得済みなら再利用）。 */
@@ -412,19 +449,21 @@
   /**
    * シフナビへのボタン。d.handoff（管理DB ③基本設定 SHIFNAVI_HANDOFF・シフナビ側の公開後にON）のときだけ、店舗・日程を引き継ぐ。
    * URL に入れるのは 種別・月・Event ID・区分（催事/常設）・日・シフト区分だけ（個人情報・トークンは入れない）。応募できるかはシフナビが判定する。
+   * s: 日程 {d, label}（その日・区分を選んだ状態）／'red'（2026-12-18 追加募集を店舗だけ・日程と区分はシフナビで選ぶ）／なし（希望シフト）。
    */
   function applyBtn(d, cat, it, s) {
+    var red = s === 'red', slot = red ? null : s;
     var url = d.applyUrl, ho = !!(d.handoff && url && it && it.eventId);
-    var b = el('button', 'apply', ho ? (s ? '応募する' : '希望シフトを提出する') : 'シフナビで確認する');
+    var b = el('button', 'apply', ho ? (slot ? '応募する' : red ? '追加募集のシフトに応募する' : '希望シフトを提出する') : 'シフナビで確認する');
     b.onclick = function () {
       if (!url) return;
       var who = cat.k === 'jousetsu' ? '\n※常設スタッフ向けの募集です。催事専任スタッフは応募対象外です。' : '';
       var go = url;
       if (ho) {
-        var q = { ap: s ? 'red' : 'hope', am: d.month, ae: it.eventId, as: cat.k === 'jousetsu' ? '常設' : '催事' };
-        if (s) { q.ad = String(s.d); q.al = s.label; }
+        var q = { ap: slot || red ? 'red' : 'hope', am: d.month, ae: it.eventId, as: cat.k === 'jousetsu' ? '常設' : '催事' };
+        if (slot) { q.ad = String(slot.d); q.al = slot.label; }
         go = url + (url.indexOf('?') >= 0 ? '&' : '?') + Object.keys(q).map(function (k) { return k + '=' + encodeURIComponent(q[k]); }).join('&');
-        if (!window.confirm('シフナビを開きます。\nログイン後、' + (s ? '選んだ店舗・日程・シフト区分' : '選んだ店舗') + 'が選択された状態で表示されます。内容を確認して提出してください。\n応募できるかどうかはシフナビで確認されます。' + who)) return;
+        if (!window.confirm('シフナビを開きます。\nログイン後、' + (red ? '選んだ店舗の追加募集の日程が表示されます。日程・シフト区分を選んで提出してください。' : (slot ? '選んだ店舗・日程・シフト区分' : '選んだ店舗') + 'が選択された状態で表示されます。内容を確認して提出してください。') + '\n応募できるかどうかはシフナビで確認されます。' + who)) return;
       } else if (!window.confirm('シフナビを開きます。\n店舗・日付・区分は自動では選択されません。シフナビでログイン後、「募集中のシフトに応募する」から選んでください。\n応募できるかどうかはシフナビで確認されます。' + who)) return;
       openUrl(go, false);
     };
